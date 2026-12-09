@@ -1,9 +1,18 @@
 // === Config ===
-const BUS_STOPS = [
-  { domId: "1002503", stopId: "1002503", title: "South Dakota Av NE + Emerson St NE" },
-  { domId: "1002511", stopId: "1002511", title: "Sargent Rd NE + Emerson St NE" },
-  { domId: "1002551", stopId: "1002551", title: "Gallatin St NE + Sargent Rd NE" },
+// Each bus card shows arrivals at one or more stops.
+//   routes:      only show these routes (optional)
+//   departingFrom: hide trips whose destination is this place, i.e. buses
+//                that are arriving to end their trip here (optional)
+const BUS_CARDS = [
+  { domId: "bus-1002503", title: "South Dakota Av NE + Emerson St NE",
+    stops: [{ id: "1002503" }] },
+  { domId: "bus-1002551", title: "Gallatin St NE + Sargent Rd NE",
+    stops: [{ id: "1002551" }] },
+  { domId: "bus-fort-totten", title: "Fort Totten",
+    stops: [{ id: "1003233", label: "Bay E" }, { id: "1003437", label: "Bay J" }],
+    routes: ["D30", "P32", "P35"], departingFrom: "Fort Totten", limit: 8 },
 ];
+const ALERT_LINES = ["RD"];
 const RAIL_CARDS = [
   { code: "B06", domId: "rail-b06", title: "Fort Totten (Red)", lines: ["RD"] },
   { code: "E06", domId: "rail-e06", title: "Fort Totten (Green/Yellow)", lines: ["GR", "YL"] },
@@ -18,6 +27,7 @@ const WMATA = {
     `https://api.wmata.com/StationPrediction.svc/json/GetPrediction/${encodeURIComponent(stationCode)}`,
   // Fallback sources, used when busPredictions fails
   busTripUpdates: "https://api.wmata.com/gtfs/bus-gtfsrt-tripupdates.pb",
+  railIncidents: "https://api.wmata.com/Incidents.svc/json/Incidents",
   busStopSchedule: (stopId) =>
     `https://api.wmata.com/Bus.svc/json/jStopSchedule?StopID=${encodeURIComponent(stopId)}`,
 };
@@ -197,7 +207,7 @@ function getTripUpdates(apiKey) {
         if (!res.ok) throw new Error(`GTFS-RT HTTP ${res.status} ${res.statusText}`);
         return parseTripUpdates(
           new Uint8Array(await res.arrayBuffer()),
-          BUS_STOPS.map((s) => s.stopId)
+          BUS_CARDS.flatMap((c) => c.stops.map((s) => s.id))
         );
       })
       .finally(() => setTimeout(() => (tripUpdatesPromise = null), 5_000));
@@ -205,7 +215,8 @@ function getTripUpdates(apiKey) {
   return tripUpdatesPromise;
 }
 
-async function busRowsFromGtfsRt(stopId, apiKey) {
+// Arrivals for one stop from the GTFS-RT feed: [{ routeId, dest, guessed, time }]
+async function gtfsRtArrivals(stopId, apiKey) {
   const [byStop, headsigns] = await Promise.all([
     getTripUpdates(apiKey),
     getHeadsigns(stopId, apiKey).catch((err) => {
@@ -213,55 +224,95 @@ async function busRowsFromGtfsRt(stopId, apiKey) {
       return { byTrip: new Map(), byDir: new Map() };
     }),
   ]);
+  return (byStop.get(stopId) || []).map((a) => {
+    // Exact match on this trip's start time; otherwise guess from the
+    // route + direction, and say so.
+    const exact = headsigns.byTrip.get(`${a.routeId}|${a.startTime}`);
+    const guess = headsigns.byDir.get(`${a.routeId}|${a.directionId}`);
+    return {
+      routeId: a.routeId,
+      dest: exact ? titleCase(exact) : guess ? titleCase(guess) : "",
+      guessed: !exact && !!guess,
+      time: a.time,
+    };
+  });
+}
+
+// Arrivals for one stop from NextBus predictions (throws if the API fails).
+async function nextBusArrivals(stopId, apiKey) {
+  const data = await wmataFetchJson(WMATA.busPredictions(stopId), apiKey);
   const nowSec = Date.now() / 1000;
-  return (byStop.get(stopId) || [])
-    .filter((a) => a.time >= nowSec - 30)
-    .sort((a, b) => a.time - b.time)
-    .slice(0, 6)
-    .map((a) => {
-      // Exact match on this trip's start time; otherwise guess from the
-      // route + direction, and say so.
-      const exact = headsigns.byTrip.get(`${a.routeId}|${a.startTime}`);
-      const guess = headsigns.byDir.get(`${a.routeId}|${a.directionId}`);
-      const dest = exact
-        ? titleCase(exact)
-        : guess
-        ? `${titleCase(guess)} (guessed)`
-        : "destination unknown";
-      const min = Math.max(0, Math.floor((a.time - nowSec) / 60));
-      return {
-        primary: `${a.routeId || "Bus"} → ${dest}`,
-        secondary: min === 0 ? "Due" : `${min} min`,
-      };
-    });
+  return (data?.Predictions || []).map((p) => ({
+    routeId: p.RouteID,
+    dest: p.DirectionText || "",
+    guessed: false,
+    time: nowSec + (Number(p.Minutes) || 0) * 60,
+  }));
+}
+
+function arrivalRow(a, label, nowSec) {
+  const dest = a.dest
+    ? `${a.dest}${a.guessed ? " (guessed)" : ""}`
+    : "destination unknown";
+  const min = Math.max(0, Math.floor((a.time - nowSec) / 60));
+  return {
+    primary: `${a.routeId || "Bus"} → ${dest}`,
+    secondary: `${min === 0 ? "Due" : `${min} min`}${label ? ` · ${label}` : ""}`,
+  };
 }
 
 // === Data loaders ===
-async function loadBus({ domId, stopId, title }, apiKey) {
-  const card = document.getElementById(`bus-${domId}`);
+async function loadBus({ domId, title, stops, routes, departingFrom, limit = 6 }, apiKey) {
+  const card = document.getElementById(domId);
   if (!card) {
-    console.error(`Missing element #bus-${domId} in index.html`);
+    console.error(`Missing element #${domId} in index.html`);
     return;
   }
   setCardStatus(card, "Loading…");
 
+  // Try NextBus for every stop; if any fails, use GTFS-RT for the whole card.
+  let source = "nextbus";
+  let perStop;
   try {
-    const data = await wmataFetchJson(WMATA.busPredictions(stopId), apiKey);
-    const preds = Array.isArray(data?.Predictions) ? data.Predictions : [];
-    const rows = preds.slice(0, 6).map((p) => ({
-      primary: `${p.RouteID || "Bus"} → ${p.DirectionText || ""}`.trim(),
-      secondary:
-        p.Minutes === 0 ? "Due" :
-        p.Minutes != null ? `${p.Minutes} min` : "—",
-    }));
-    renderList(card, rows);
-    setCardStatus(card, data?.StopName || `Stop ${stopId}`);
+    perStop = await Promise.all(stops.map((s) => nextBusArrivals(s.id, apiKey)));
   } catch (err) {
-    console.warn(`NextBus predictions failed for ${stopId}; using GTFS-RT feed.`, err);
-    renderList(card, await busRowsFromGtfsRt(stopId, apiKey));
-    setCardStatus(card, `${title || `Stop ${stopId}`} · realtime feed`);
+    console.warn(`NextBus predictions failed for ${domId}; using GTFS-RT feed.`, err);
+    source = "gtfsrt";
+    perStop = await Promise.all(stops.map((s) => gtfsRtArrivals(s.id, apiKey)));
   }
+
+  const nowSec = Date.now() / 1000;
+  const skipDest = departingFrom?.toLowerCase();
+  const rows = perStop
+    .flatMap((arrivals, i) => arrivals.map((a) => ({ a, label: stops[i].label })))
+    .filter(({ a }) => !routes || routes.includes(a.routeId))
+    .filter(({ a }) => !skipDest || !a.dest.toLowerCase().includes(skipDest))
+    .filter(({ a }) => a.time >= nowSec - 30)
+    .sort((x, y) => x.a.time - y.a.time)
+    .slice(0, limit)
+    .map(({ a, label }) => arrivalRow(a, label, nowSec));
+
+  renderList(card, rows);
+  setCardStatus(card, source === "gtfsrt" ? `${title} · realtime feed` : title);
   setCardUpdated(card);
+}
+
+async function loadRailAlerts(apiKey) {
+  const banner = document.getElementById("rail-alerts");
+  const data = await wmataFetchJson(WMATA.railIncidents, apiKey);
+  const alerts = (data?.Incidents || []).filter((inc) =>
+    String(inc.LinesAffected || "")
+      .split(/[;,\s]+/)
+      .some((l) => ALERT_LINES.includes(l))
+  );
+  const ul = $("[data-alerts]", banner);
+  ul.innerHTML = "";
+  for (const inc of alerts) {
+    const li = document.createElement("li");
+    li.textContent = inc.Description || inc.IncidentType || "Service alert";
+    ul.appendChild(li);
+  }
+  banner.hidden = alerts.length === 0;
 }
 
 async function loadRail({ code, domId, title, lines }, apiKey) {
@@ -304,7 +355,7 @@ async function refreshAll() {
     status.textContent = "Add your WMATA API key to load predictions.";
     // Clear cards to avoid stale data
     const cards = [
-      ...BUS_STOPS.map((s) => document.getElementById(`bus-${s.domId}`)),
+      ...BUS_CARDS.map((c) => document.getElementById(c.domId)),
       ...RAIL_CARDS.map((rc) => document.getElementById(rc.domId)),
     ];
     for (const card of cards) {
@@ -317,8 +368,9 @@ async function refreshAll() {
 
   status.textContent = "Refreshing…";
   const jobs = [
-    ...BUS_STOPS.map((s) => [document.getElementById(`bus-${s.domId}`), loadBus(s, apiKey)]),
+    ...BUS_CARDS.map((c) => [document.getElementById(c.domId), loadBus(c, apiKey)]),
     ...RAIL_CARDS.map((rc) => [document.getElementById(rc.domId), loadRail(rc, apiKey)]),
+    [null, loadRailAlerts(apiKey)],
   ];
   const results = await Promise.allSettled(jobs.map(([, p]) => p));
   const errors = [];

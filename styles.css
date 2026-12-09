@@ -98,6 +98,17 @@ button.secondary {
   color: var(--text);
 }
 
+.alert-banner {
+  background: #3a1214;
+  border: 1px solid #b4282e;
+  border-left: 6px solid #e5343a;
+  border-radius: 14px;
+  padding: 12px 14px;
+}
+.alert-banner[hidden] { display: none; }
+.alert-banner ul { margin: 6px 0 0; padding-left: 18px; }
+.alert-banner li + li { margin-top: 4px; }
+
 .muted { color: var(--muted); }
 .meta {
   display: flex;
